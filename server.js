@@ -65,7 +65,9 @@ const allocate = db.transaction((agent) => {
   const changed = db.prepare("UPDATE tasks SET status='assigned',agent=?,assigned_at=? WHERE id=? AND status='available'").run(agent,now(),task.id);
   if (!changed.changes) return null;
   const email = db.prepare('SELECT email FROM agents WHERE name=?').get(agent)?.email || '';
-  log.run(task.id,agent,'assigned',JSON.stringify({email}),now());
+  const assignedAt = now();
+  log.run(task.id,agent,'assigned',JSON.stringify({email}),assignedAt);
+  pushSheetActivity({action:'assigned',taskId:task.id,agent,email,at:assignedAt});
   return { id:task.id, ...JSON.parse(task.payload) };
 });
 app.post('/api/next', (req,res) => {
@@ -86,7 +88,7 @@ app.post('/api/submit', async (req,res) => {
   const update = db.prepare("UPDATE tasks SET status='completed',annotation=?,submitted_at=? WHERE id=? AND agent=? AND status='assigned'").run(JSON.stringify(annotation),submittedAt,taskId,agent);
   if (!update.changes) return res.status(409).json({error:'This task is not assigned to your login or was already submitted.'});
   log.run(taskId,agent,'submitted',JSON.stringify({email,annotation,durationSeconds}),submittedAt);
-  const record = { taskId, agent, email, annotation, submittedAt, durationSeconds };
+  const record = { action:'submitted',taskId,agent,email,annotation,submittedAt,at:submittedAt,durationSeconds };
   pushSheetActivity(record);
   res.json({ok:true, stats:summary()});
 });
