@@ -37,7 +37,7 @@ const summary = () => ({
   assigned: db.prepare("SELECT count(*) n FROM tasks WHERE status='assigned'").get().n,
   completed: db.prepare("SELECT count(*) n FROM tasks WHERE status='completed'").get().n
 });
-app.get('/api/health', (req,res) => res.json({ ok:true, app:'BergFlow Annotation Dashboard' }));
+app.get('/api/health', (req,res) => res.json({ ok:true, app:'HITL Data Annotation Dashboard' }));
 app.get('/api/stats', (req,res) => res.json(summary()));
 app.post('/api/login', (req,res) => {
   const name = String(req.body.name || '').trim().replace(/\s+/g,' ').slice(0,80);
@@ -106,4 +106,4 @@ app.post('/api/admin/reset-assignments', adminOK, (req,res) => {
 });
 app.get('*', (req,res) => res.sendFile(path.join(__dirname,'public','index.html')));
 const port = process.env.PORT || 3000;
-app.listen(port,'0.0.0.0',() => console.log('BergFlow dashboard listening on '+port));
+app.listen(port,'0.0.0.0',() => console.log('HITL Data dashboard listening on '+port));
