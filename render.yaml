@@ -9,8 +9,6 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      - key: DATABASE_URL
-        sync: false
       - key: ADMIN_KEY
         generateValue: true
       - key: SHEETS_WEBHOOK_URL
