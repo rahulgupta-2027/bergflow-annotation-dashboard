@@ -1,0 +1,113 @@
+const express = require('express');
+const Database = require('better-sqlite3');
+const multer = require('multer');
+const { parse } = require('csv-parse/sync');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const app = express();
+app.use(express.json({ limit: '2mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const db = new Database(path.join(DATA_DIR, 'bergflow.sqlite'));
+db.pragma('journal_mode = WAL');
+db.exec(`
+CREATE TABLE IF NOT EXISTS tasks (
+ id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'available',
+ agent TEXT, assigned_at TEXT, submitted_at TEXT, annotation TEXT
+);
+CREATE TABLE IF NOT EXISTS agents (name TEXT PRIMARY KEY, last_seen TEXT);
+CREATE TABLE IF NOT EXISTS events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, agent TEXT, action TEXT, detail TEXT, at TEXT
+);
+`);
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
+const now = () => new Date().toISOString();
+const adminOK = (req, res, next) => {
+  const supplied = req.headers['x-admin-key'] || req.body?.adminKey;
+  if (!process.env.ADMIN_KEY || supplied !== process.env.ADMIN_KEY) return res.status(401).json({ error: 'Admin key is missing or incorrect.' });
+  next();
+};
+const log = db.prepare('INSERT INTO events(task_id,agent,action,detail,at) VALUES(?,?,?,?,?)');
+const summary = () => ({
+  total: db.prepare('SELECT count(*) n FROM tasks').get().n,
+  available: db.prepare("SELECT count(*) n FROM tasks WHERE status='available'").get().n,
+  assigned: db.prepare("SELECT count(*) n FROM tasks WHERE status='assigned'").get().n,
+  completed: db.prepare("SELECT count(*) n FROM tasks WHERE status='completed'").get().n
+});
+
+app.get('/api/health', (req,res) => res.json({ ok:true, app:'BergFlow Annotation Dashboard' }));
+app.get('/api/stats', (req,res) => res.json(summary()));
+app.post('/api/login', (req,res) => {
+  const name = String(req.body.name || '').trim().replace(/\s+/g,' ').slice(0,80);
+  if (!name) return res.status(400).json({error:'Enter your agent name.'});
+  db.prepare('INSERT INTO agents(name,last_seen) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen').run(name,now());
+  res.json({ name });
+});
+
+// Immediate transaction ensures two agents cannot receive the same available task.
+const allocate = db.transaction((agent) => {
+  const task = db.prepare("SELECT id,payload FROM tasks WHERE status='available' ORDER BY RANDOM() LIMIT 1").get();
+  if (!task) return null;
+  const changed = db.prepare("UPDATE tasks SET status='assigned',agent=?,assigned_at=? WHERE id=? AND status='available'").run(agent,now(),task.id);
+  if (!changed.changes) return null;
+  log.run(task.id,agent,'assigned','Random task allocation',now());
+  return { id:task.id, ...JSON.parse(task.payload) };
+});
+app.post('/api/next', (req,res) => {
+  const agent = String(req.body.agent || '').trim();
+  if (!agent) return res.status(400).json({error:'Login first.'});
+  const task = allocate.immediate(agent);
+  if (!task) return res.status(404).json({error:'No unassigned tasks are available.'});
+  res.json({task});
+});
+
+app.post('/api/submit', async (req,res) => {
+  const { agent, taskId, annotation } = req.body || {};
+  if (!agent || !taskId || !annotation || typeof annotation !== 'object') return res.status(400).json({error:'Missing agent, task or annotation.'});
+  const update = db.prepare("UPDATE tasks SET status='completed',annotation=?,submitted_at=? WHERE id=? AND agent=? AND status='assigned'").run(JSON.stringify(annotation),now(),taskId,agent);
+  if (!update.changes) return res.status(409).json({error:'This task is not assigned to your login or was already submitted.'});
+  log.run(taskId,agent,'submitted',JSON.stringify(annotation),now());
+  const record = { taskId, agent, annotation, submittedAt:now() };
+  if (process.env.SHEETS_WEBHOOK_URL) {
+    try {
+      await fetch(process.env.SHEETS_WEBHOOK_URL, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(record) });
+    } catch (e) { console.error('Sheets sync failed:',e.message); }
+  }
+  res.json({ok:true, stats:summary()});
+});
+
+app.post('/api/admin/import', adminOK, upload.single('file'), (req,res) => {
+  if (!req.file) return res.status(400).json({error:'Choose a CSV file.'});
+  let rows;
+  try { rows = parse(req.file.buffer.toString('utf8').replace(/^\uFEFF/,''), { columns:true, skip_empty_lines:true, trim:true, relax_column_count:true }); }
+  catch(e) { return res.status(400).json({error:'Could not read CSV: '+e.message}); }
+  if (!rows.length) return res.status(400).json({error:'CSV has no data rows.'});
+  const headers = Object.keys(rows[0] || {});
+  const idHeader = headers.find(h => /^(id|task.?id|item.?id|record.?id)$/i.test(h));
+  const insert = db.prepare('INSERT OR IGNORE INTO tasks(id,payload,status) VALUES(?,?,\'available\')');
+  const add = db.transaction((items) => {
+    let count=0;
+    for (const row of items) {
+      const id = String((idHeader && row[idHeader]) || row.ID || row.id || crypto.randomUUID()).trim();
+      if (!id) continue;
+      count += insert.run(id,JSON.stringify(row)).changes;
+    }
+    return count;
+  });
+  const imported = add(rows);
+  res.json({ imported, skipped:rows.length-imported, headers, stats:summary() });
+});
+app.get('/api/admin/overview', adminOK, (req,res) => {
+  const recent = db.prepare('SELECT id,agent,status,assigned_at,submitted_at FROM tasks ORDER BY COALESCE(submitted_at,assigned_at) DESC LIMIT 100').all();
+  res.json({stats:summary(), recent, agents:db.prepare('SELECT name,last_seen FROM agents ORDER BY name').all()});
+});
+app.post('/api/admin/reset-assignments', adminOK, (req,res) => {
+  const result = db.prepare("UPDATE tasks SET status='available',agent=NULL,assigned_at=NULL WHERE status='assigned'").run();
+  res.json({released:result.changes,stats:summary()});
+});
+app.get('*', (req,res) => res.sendFile(path.join(__dirname,'public','index.html')));
+const port = process.env.PORT || 3000;
+app.listen(port,'0.0.0.0',() => console.log('BergFlow dashboard listening on '+port));
