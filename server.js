@@ -98,6 +98,39 @@ app.post('/api/admin/import', adminOK, upload.single('file'), (req,res) => {
 });
 
 
+
+async function fetchSheetValues() {
+  const url = process.env.SHEETS_WEBHOOK_URL;
+  if (!url) throw new Error('SHEETS_WEBHOOK_URL is not configured in Render.');
+  const response = await fetch(url, { method: 'GET' });
+  if (!response.ok) throw new Error('Google Sheets request failed with HTTP ' + response.status);
+  const result = await response.json();
+  if (!result.ok) throw new Error(result.error || 'Google Sheet could not be read.');
+  return result.values || [];
+}
+
+function importSheetValues(values) {
+  if (!Array.isArray(values) || values.length < 2) {
+    throw new Error('The selected Google Sheet tab has no data rows.');
+  }
+  const headers = values[0].map((h, i) => String(h || ('Column ' + (i + 1))).trim());
+  const idIndex = headers.findIndex(h => /^(id|task.?id|item.?id|record.?id)$/i.test(h));
+  const insert = db.prepare("INSERT OR IGNORE INTO tasks(id,payload,status) VALUES(?,?,'available')");
+  const add = db.transaction(rows => {
+    let count = 0;
+    rows.forEach((cells, index) => {
+      const row = {};
+      headers.forEach((header, i) => { row[header] = cells[i] == null ? '' : cells[i]; });
+      const rawId = idIndex >= 0 ? cells[idIndex] : '';
+      const id = String(rawId || ('sheet-row-' + (index + 2))).trim();
+      if (id) count += insert.run(id, JSON.stringify(row)).changes;
+    });
+    return count;
+  });
+  const imported = add(values.slice(1));
+  return { imported, skipped: values.length - 1 - imported, stats: summary() };
+}
+
 app.post('/api/admin/sync-sheet', adminOK, async (req,res) => {
   try {
     const result = importSheetValues(await fetchSheetValues());
