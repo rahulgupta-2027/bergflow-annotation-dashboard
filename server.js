@@ -33,6 +33,16 @@ const adminOK = (req, res, next) => {
   next();
 };
 const log = db.prepare('INSERT INTO events(task_id,agent,action,detail,at) VALUES(?,?,?,?,?)');
+function pushSheetActivity(record) {
+  if (!process.env.SHEETS_WEBHOOK_URL) return;
+  fetch(process.env.SHEETS_WEBHOOK_URL, {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(record)
+  }).then(response => {
+    if (!response.ok) console.error('Activity sheet sync returned HTTP',response.status);
+  }).catch(error => console.error('Activity sheet sync failed:',error.message));
+}
 const summary = () => ({
   total: db.prepare('SELECT count(*) n FROM tasks').get().n,
   available: db.prepare("SELECT count(*) n FROM tasks WHERE status='available'").get().n,
@@ -77,12 +87,7 @@ app.post('/api/submit', async (req,res) => {
   if (!update.changes) return res.status(409).json({error:'This task is not assigned to your login or was already submitted.'});
   log.run(taskId,agent,'submitted',JSON.stringify({email,annotation,durationSeconds}),submittedAt);
   const record = { taskId, agent, email, annotation, submittedAt, durationSeconds };
-  if (process.env.SHEETS_WEBHOOK_URL) {
-    try {
-      const response = await fetch(process.env.SHEETS_WEBHOOK_URL, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(record) });
-      if (!response.ok) console.error('Sheets sync returned HTTP', response.status);
-    } catch (e) { console.error('Sheets sync failed:',e.message); }
-  }
+  pushSheetActivity(record);
   res.json({ok:true, stats:summary()});
 });
 app.post('/api/admin/import', adminOK, upload.single('file'), (req,res) => {
@@ -162,6 +167,7 @@ app.post('/api/skip', (req,res) => {
   const update = db.prepare("UPDATE tasks SET status='available',agent=NULL,assigned_at=NULL WHERE id=? AND agent=? AND status='assigned'").run(taskId,agent);
   if (!update.changes) return res.status(409).json({error:'This task is no longer assigned to your login.'});
   log.run(taskId,agent,'skipped',JSON.stringify({email,durationSeconds,reason:'Agent released task back to shared queue'}),skippedAt);
+  pushSheetActivity({action:'skipped',taskId,agent,email,at:skippedAt,durationSeconds});
   res.json({ok:true,stats:summary()});
 });
 
