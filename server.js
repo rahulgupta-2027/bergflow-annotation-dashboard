@@ -18,11 +18,13 @@ CREATE TABLE IF NOT EXISTS tasks (
  id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'available',
  agent TEXT, assigned_at TEXT, submitted_at TEXT, annotation TEXT
 );
-CREATE TABLE IF NOT EXISTS agents (name TEXT PRIMARY KEY, last_seen TEXT);
+CREATE TABLE IF NOT EXISTS agents (name TEXT PRIMARY KEY, email TEXT, last_seen TEXT);
 CREATE TABLE IF NOT EXISTS events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, agent TEXT, action TEXT, detail TEXT, at TEXT
 );
 `);
+const agentColumns = db.prepare('PRAGMA table_info(agents)').all().map(c => c.name);
+if (!agentColumns.includes('email')) db.exec('ALTER TABLE agents ADD COLUMN email TEXT');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
 const now = () => new Date().toISOString();
 const adminOK = (req, res, next) => {
@@ -41,16 +43,19 @@ app.get('/api/health', (req,res) => res.json({ ok:true, app:'HITL Data Annotatio
 app.get('/api/stats', (req,res) => res.json(summary()));
 app.post('/api/login', (req,res) => {
   const name = String(req.body.name || '').trim().replace(/\s+/g,' ').slice(0,80);
+  const email = String(req.body.email || '').trim().toLowerCase().slice(0,160);
   if (!name) return res.status(400).json({error:'Enter your agent name.'});
-  db.prepare('INSERT INTO agents(name,last_seen) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen').run(name,now());
-  res.json({ name });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({error:'Enter a valid work email address.'});
+  db.prepare('INSERT INTO agents(name,email,last_seen) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET email=excluded.email,last_seen=excluded.last_seen').run(name,email,now());
+  res.json({ name, email });
 });
 const allocate = db.transaction((agent) => {
   const task = db.prepare("SELECT id,payload FROM tasks WHERE status='available' ORDER BY RANDOM() LIMIT 1").get();
   if (!task) return null;
   const changed = db.prepare("UPDATE tasks SET status='assigned',agent=?,assigned_at=? WHERE id=? AND status='available'").run(agent,now(),task.id);
   if (!changed.changes) return null;
-  log.run(task.id,agent,'assigned','Random task allocation',now());
+  const email = db.prepare('SELECT email FROM agents WHERE name=?').get(agent)?.email || '';
+  log.run(task.id,agent,'assigned',JSON.stringify({email}),now());
   return { id:task.id, ...JSON.parse(task.payload) };
 });
 app.post('/api/next', (req,res) => {
@@ -63,10 +68,15 @@ app.post('/api/next', (req,res) => {
 app.post('/api/submit', async (req,res) => {
   const { agent, taskId, annotation } = req.body || {};
   if (!agent || !taskId || !annotation || typeof annotation !== 'object') return res.status(400).json({error:'Missing agent, task or annotation.'});
-  const update = db.prepare("UPDATE tasks SET status='completed',annotation=?,submitted_at=? WHERE id=? AND agent=? AND status='assigned'").run(JSON.stringify(annotation),now(),taskId,agent);
+  const started = db.prepare("SELECT assigned_at FROM tasks WHERE id=? AND agent=? AND status='assigned'").get(taskId,agent);
+  if (!started) return res.status(409).json({error:'This task is not assigned to your login or was already submitted.'});
+  const submittedAt = now();
+  const durationSeconds = Math.max(0, Math.round((Date.parse(submittedAt)-Date.parse(started.assigned_at))/1000));
+  const email = db.prepare('SELECT email FROM agents WHERE name=?').get(agent)?.email || '';
+  const update = db.prepare("UPDATE tasks SET status='completed',annotation=?,submitted_at=? WHERE id=? AND agent=? AND status='assigned'").run(JSON.stringify(annotation),submittedAt,taskId,agent);
   if (!update.changes) return res.status(409).json({error:'This task is not assigned to your login or was already submitted.'});
-  log.run(taskId,agent,'submitted',JSON.stringify(annotation),now());
-  const record = { taskId, agent, annotation, submittedAt:now() };
+  log.run(taskId,agent,'submitted',JSON.stringify({email,annotation,durationSeconds}),submittedAt);
+  const record = { taskId, agent, email, annotation, submittedAt, durationSeconds };
   if (process.env.SHEETS_WEBHOOK_URL) {
     try {
       const response = await fetch(process.env.SHEETS_WEBHOOK_URL, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(record) });
@@ -144,10 +154,33 @@ app.post('/api/admin/sync-sheet', adminOK, async (req,res) => {
 app.post('/api/skip', (req,res) => {
   const { agent, taskId } = req.body || {};
   if (!agent || !taskId) return res.status(400).json({error:'Missing agent or task ID.'});
+  const started = db.prepare("SELECT assigned_at FROM tasks WHERE id=? AND agent=? AND status='assigned'").get(taskId,agent);
+  if (!started) return res.status(409).json({error:'This task is no longer assigned to your login.'});
+  const skippedAt = now();
+  const durationSeconds = Math.max(0, Math.round((Date.parse(skippedAt)-Date.parse(started.assigned_at))/1000));
+  const email = db.prepare('SELECT email FROM agents WHERE name=?').get(agent)?.email || '';
   const update = db.prepare("UPDATE tasks SET status='available',agent=NULL,assigned_at=NULL WHERE id=? AND agent=? AND status='assigned'").run(taskId,agent);
   if (!update.changes) return res.status(409).json({error:'This task is no longer assigned to your login.'});
-  log.run(taskId,agent,'skipped','Agent released task back to shared queue',now());
+  log.run(taskId,agent,'skipped',JSON.stringify({email,durationSeconds,reason:'Agent released task back to shared queue'}),skippedAt);
   res.json({ok:true,stats:summary()});
+});
+
+
+app.get('/api/admin/activity', adminOK, (req,res) => {
+  const events = db.prepare("SELECT task_id AS taskId,agent,action,detail,at FROM events ORDER BY id DESC LIMIT 2000").all();
+  const byAgent = new Map();
+  for (const event of events) {
+    let detail = {};
+    try { detail = JSON.parse(event.detail || '{}'); } catch {}
+    const key = event.agent || 'Unknown';
+    if (!byAgent.has(key)) byAgent.set(key,{agent:key,email:detail.email || '',submitted:0,skipped:0,totalSubmittedSeconds:0,averageAptSeconds:0});
+    const row = byAgent.get(key);
+    if (detail.email) row.email = detail.email;
+    if (event.action === 'submitted') { row.submitted++; row.totalSubmittedSeconds += Number(detail.durationSeconds || 0); }
+    if (event.action === 'skipped') row.skipped++;
+  }
+  const agents = [...byAgent.values()].map(row => ({...row,averageAptSeconds:row.submitted ? Math.round(row.totalSubmittedSeconds/row.submitted) : 0}));
+  res.json({events:events.map(event=>({...event,detail:(()=>{try{return JSON.parse(event.detail || '{}')}catch{return {raw:event.detail}}})()})),agents});
 });
 
 app.get('/api/admin/overview', adminOK, (req,res) => {
