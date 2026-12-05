@@ -97,35 +97,24 @@ app.post('/api/admin/import', adminOK, upload.single('file'), (req,res) => {
   res.json({ imported, skipped:rows.length-imported, headers, stats:summary() });
 });
 
+
 app.post('/api/admin/sync-sheet', adminOK, async (req,res) => {
-  const url = process.env.SHEETS_WEBHOOK_URL;
-  if (!url) return res.status(500).json({error:'SHEETS_WEBHOOK_URL is not configured in Render.'});
   try {
-    const response = await fetch(url, { method:'GET' });
-    if (!response.ok) return res.status(502).json({error:'Google Sheets request failed with HTTP '+response.status});
-    const result = await response.json();
-    if (!result.ok) return res.status(502).json({error:result.error || 'Google Sheet could not be read.'});
-    const values = result.values || [];
-    if (values.length < 2) return res.status(400).json({error:'The selected Google Sheet tab has no data rows.'});
-    const headers = values[0].map((h,i) => String(h || ('Column '+(i+1))).trim());
-    const idIndex = headers.findIndex(h => /^(id|task.?id|item.?id|record.?id)$/i.test(h));
-    const insert = db.prepare("INSERT OR IGNORE INTO tasks(id,payload,status) VALUES(?,?,'available')");
-    const add = db.transaction((dataRows) => {
-      let count = 0;
-      dataRows.forEach((cells,index) => {
-        const row = {};
-        headers.forEach((header,i) => { row[header] = cells[i] ?? ''; });
-        const id = String((idIndex >= 0 ? cells[idIndex] : '') || 'sheet-row-'+(index+2)).trim();
-        if (id) count += insert.run(id,JSON.stringify(row)).changes;
-      });
-      return count;
-    });
-    const imported = add(values.slice(1));
-    res.json({ok:true, imported, skipped:values.length-1-imported, stats:summary()});
+    const result = importSheetValues(await fetchSheetValues());
+    res.json({ok:true,...result});
   } catch (e) {
     console.error('Google Sheet sync failed:',e.message);
     res.status(502).json({error:'Google Sheet sync failed: '+e.message});
   }
+});
+
+app.post('/api/skip', (req,res) => {
+  const { agent, taskId } = req.body || {};
+  if (!agent || !taskId) return res.status(400).json({error:'Missing agent or task ID.'});
+  const update = db.prepare("UPDATE tasks SET status='available',agent=NULL,assigned_at=NULL WHERE id=? AND agent=? AND status='assigned'").run(taskId,agent);
+  if (!update.changes) return res.status(409).json({error:'This task is no longer assigned to your login.'});
+  log.run(taskId,agent,'skipped','Agent released task back to shared queue',now());
+  res.json({ok:true,stats:summary()});
 });
 
 app.get('/api/admin/overview', adminOK, (req,res) => {
@@ -138,4 +127,12 @@ app.post('/api/admin/reset-assignments', adminOK, (req,res) => {
 });
 app.get('*', (req,res) => res.sendFile(path.join(__dirname,'public','index.html')));
 const port = process.env.PORT || 3000;
-app.listen(port,'0.0.0.0',() => console.log('HITL Data dashboard listening on '+port));
+app.listen(port,'0.0.0.0',() => {
+  console.log('HITL Data dashboard listening on '+port);
+  fetchSheetValues()
+    .then(values => {
+      const result = importSheetValues(values);
+      console.log('Startup Google Sheet sync:',result.imported,'new tasks,',result.skipped,'already present.');
+    })
+    .catch(error => console.error('Startup Google Sheet sync skipped:',error.message));
+});
