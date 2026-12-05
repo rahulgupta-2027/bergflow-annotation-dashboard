@@ -15,6 +15,6 @@
 <label for="adminKey">Admin key</label><input type="password" id="adminKey" placeholder="Enter ADMIN_KEY from Render">
 <button id="syncSheetBtn" class="secondary full">Import from connected Google Sheet</button><p id="sheetSyncMessage" class="hint">Loads rows from the connected Google Sheet tab.</p><label for="csvFile">Or import task dataset (CSV)</label><input type="file" id="csvFile" accept=".csv,text/csv"><button id="importBtn" class="primary full">Import CSV dataset</button><p id="importMessage" class="hint">CSV header row is required. Existing task IDs are skipped.</p>
 <div class="rule"></div><h3>Allocation rules</h3><ul class="rules"><li>Tasks are selected randomly.</li><li>A task is locked to one agent at allocation.</li><li>Submitted tasks cannot be submitted again.</li><li>Unclaimed tasks remain in the pool.</li></ul>
-<button id="refreshBtn" class="secondary full">View agent activity & APT</button><div id="adminMessage" class="hint"></div><p class="hint">Activity report includes agent email, task ID, submit/skip action and time per ID.</p></aside></div>
+<button id="refreshBtn" class="secondary full">View agent activity & APT</button><div id="adminMessage" class="hint"></div><p class="hint">Activity report includes agent email, task ID, submit/skip action and time per ID.</p><div id="activityReport"></div></aside></div>
 <footer>HITL DATA <span>•</span> INTERNAL TASK OPERATIONS</footer>
 </main></div><script src="/app.js"></script></body></html>
