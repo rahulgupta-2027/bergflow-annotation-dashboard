@@ -96,6 +96,38 @@ app.post('/api/admin/import', adminOK, upload.single('file'), (req,res) => {
   const imported = add(rows);
   res.json({ imported, skipped:rows.length-imported, headers, stats:summary() });
 });
+
+app.post('/api/admin/sync-sheet', adminOK, async (req,res) => {
+  const url = process.env.SHEETS_WEBHOOK_URL;
+  if (!url) return res.status(500).json({error:'SHEETS_WEBHOOK_URL is not configured in Render.'});
+  try {
+    const response = await fetch(url, { method:'GET' });
+    if (!response.ok) return res.status(502).json({error:'Google Sheets request failed with HTTP '+response.status});
+    const result = await response.json();
+    if (!result.ok) return res.status(502).json({error:result.error || 'Google Sheet could not be read.'});
+    const values = result.values || [];
+    if (values.length < 2) return res.status(400).json({error:'The selected Google Sheet tab has no data rows.'});
+    const headers = values[0].map((h,i) => String(h || ('Column '+(i+1))).trim());
+    const idIndex = headers.findIndex(h => /^(id|task.?id|item.?id|record.?id)$/i.test(h));
+    const insert = db.prepare("INSERT OR IGNORE INTO tasks(id,payload,status) VALUES(?,?,'available')");
+    const add = db.transaction((dataRows) => {
+      let count = 0;
+      dataRows.forEach((cells,index) => {
+        const row = {};
+        headers.forEach((header,i) => { row[header] = cells[i] ?? ''; });
+        const id = String((idIndex >= 0 ? cells[idIndex] : '') || 'sheet-row-'+(index+2)).trim();
+        if (id) count += insert.run(id,JSON.stringify(row)).changes;
+      });
+      return count;
+    });
+    const imported = add(values.slice(1));
+    res.json({ok:true, imported, skipped:values.length-1-imported, stats:summary()});
+  } catch (e) {
+    console.error('Google Sheet sync failed:',e.message);
+    res.status(502).json({error:'Google Sheet sync failed: '+e.message});
+  }
+});
+
 app.get('/api/admin/overview', adminOK, (req,res) => {
   const recent = db.prepare('SELECT id,agent,status,assigned_at,submitted_at FROM tasks ORDER BY COALESCE(submitted_at,assigned_at) DESC LIMIT 100').all();
   res.json({stats:summary(), recent, agents:db.prepare('SELECT name,last_seen FROM agents ORDER BY name').all()});
