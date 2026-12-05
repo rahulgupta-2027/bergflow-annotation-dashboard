@@ -13,7 +13,7 @@
 <p id="agentMessage" class="message"></p></section>
 <aside class="panel admin"><div class="panel-head"><div><p class="eyebrow">SUPERVISOR TOOLS</p><h2>Dataset & controls</h2></div><span class="lock">⌑ Admin</span></div>
 <label for="adminKey">Admin key</label><input type="password" id="adminKey" placeholder="Enter ADMIN_KEY from Render">
-<label for="csvFile">Import task dataset (CSV)</label><input type="file" id="csvFile" accept=".csv,text/csv"><button id="importBtn" class="primary full">Import CSV dataset</button><p id="importMessage" class="hint">CSV header row is required. Existing task IDs are skipped.</p>
+<button id="syncSheetBtn" class="secondary full">Import from connected Google Sheet</button><p id="sheetSyncMessage" class="hint">Loads rows from the connected Google Sheet tab.</p><label for="csvFile">Or import task dataset (CSV)</label><input type="file" id="csvFile" accept=".csv,text/csv"><button id="importBtn" class="primary full">Import CSV dataset</button><p id="importMessage" class="hint">CSV header row is required. Existing task IDs are skipped.</p>
 <div class="rule"></div><h3>Allocation rules</h3><ul class="rules"><li>Tasks are selected randomly.</li><li>A task is locked to one agent at allocation.</li><li>Submitted tasks cannot be submitted again.</li><li>Unclaimed tasks remain in the pool.</li></ul>
 <button id="refreshBtn" class="secondary full">Refresh dashboard</button><div id="adminMessage" class="hint"></div></aside></div>
 <footer>HITL DATA <span>•</span> INTERNAL TASK OPERATIONS</footer>
